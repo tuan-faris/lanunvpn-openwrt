@@ -1,0 +1,20 @@
+#!/bin/sh
+set -eu
+# Offline image builds defer live-router validation until first boot/manual setup.
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+D=/etc/lanunvpn; P=/usr/libexec/lanunvpn-independent
+fail(){ echo "LanunVPN: $*" >&2; exit 1; }
+lan_ip=$(ip -4 addr show dev br-lan 2>/dev/null | awk '/inet / { if ($2 ~ /\/24$/) {sub(/\/24$/, "", $2); print $2} }')
+printf '%s\n' "$lan_ip" | awk -F. 'NF==4 && $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ && $2<=255 && $3<=255 && $4>=1 && $4<=254 && ($1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168)) {n++} END{exit !(NR==1 && n==1)}' || fail 'Requires one private IPv4 /24 address on br-lan.'
+if [ -e "$P" ] || [ -e "$D" ] || [ -e /usr/share/lanunvpn ] || [ -e /etc/init.d/lanunvpn-core ] || [ -e /etc/init.d/lanunvpn-web ]; then
+ [ -f "$D/.package-managed" ] || fail 'Manual or legacy installation detected. Use its migration/upgrade procedure; nothing overwritten.'
+ [ -x /usr/bin/lua ] || fail 'Cannot validate stopped state.'
+ [ -z "$(cat /tmp/lanunvpn/route.mode 2>/dev/null || true)" ] || fail 'Stop VPN before package upgrade.'
+ [ ! -e /tmp/lanunvpn/action.lock ] && [ ! -e /tmp/lanunvpn/switch.guard ] || fail 'LanunVPN operation in progress.'
+ for role in core route-core candidate sing-active sing-candidate; do
+  if ubus call service list "{\"name\":\"lanunvpn-$role\"}" | grep -Eq '"running"[[:space:]]*:[[:space:]]*true'; then fail 'Stop VPN before package upgrade.'; fi
+ done
+else
+ if netstat -lnt 2>/dev/null | grep -Eq ':(10101|10881|10882|10883|10884|10911|10912|10913|10914|10915|10916|12389|12390|12391|12392) '; then fail 'A required TCP port is already occupied.'; fi
+fi
+exit 0

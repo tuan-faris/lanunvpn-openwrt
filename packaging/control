@@ -1,0 +1,8 @@
+Package: lanunvpn-router
+Version: 5.6.9-1
+Architecture: all
+Maintainer: LanunVPN Project
+Section: net
+Priority: optional
+Depends: lua, luci-lib-jsonc, luci-lib-nixio, uhttpd, curl, ca-bundle, openssl-util, ip-full, xray-core, sing-box (>= 1.12.0)
+Description: Independent LAN-only OpenWrt VPN console with GhostChain secondary exits and DNS ad blocking. Core binaries supplied by firmware feeds.

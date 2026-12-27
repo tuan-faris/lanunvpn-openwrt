@@ -1,0 +1,67 @@
+#!/bin/sh
+# Temporary LAN forward block, separate from the route rules. Owned by LanunVPN only.
+set -eu
+R=/tmp/lanunvpn
+M="$R/switch.guard"
+N=LANUNVPN_SWITCH
+N6=LANUNVPN6_SWITCH
+IPSET='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4'
+owned(){ cat "$M" 2>/dev/null || true; }
+active(){
+ case "$(owned)" in
+ nftables) nft list table inet lanunvpn_switch >/dev/null 2>&1;;
+ iptables) iptables -w 3 -C FORWARD -i br-lan -j "$N" >/dev/null 2>&1 && ip6tables -w 3 -C FORWARD -i br-lan -j "$N6" >/dev/null 2>&1;;
+ *) return 1;; esac
+}
+disable(){
+ case "$(owned)" in
+ nftables)
+  if nft list table inet lanunvpn_switch >/dev/null 2>&1; then nft delete table inet lanunvpn_switch || return 1; fi;;
+ iptables)
+  if iptables -w 3 -C FORWARD -i br-lan -j "$N" >/dev/null 2>&1; then iptables -w 3 -D FORWARD -i br-lan -j "$N" || return 1; fi
+  if ip6tables -w 3 -C FORWARD -i br-lan -j "$N6" >/dev/null 2>&1; then ip6tables -w 3 -D FORWARD -i br-lan -j "$N6" || return 1; fi
+  if iptables -w 3 -S "$N" >/dev/null 2>&1; then iptables -w 3 -F "$N" && iptables -w 3 -X "$N" || return 1; fi
+  if ip6tables -w 3 -S "$N6" >/dev/null 2>&1; then ip6tables -w 3 -F "$N6" && ip6tables -w 3 -X "$N6" || return 1; fi;;
+ esac
+ rm -f "$M"
+}
+enable(){
+ [ ! -e "$M" ] || return 1
+ mode=$(/usr/libexec/lanunvpn-independent/route-rules detect)
+ case "$mode" in
+ nftables)
+  ! nft list table inet lanunvpn_switch >/dev/null 2>&1 || return 1
+  cat > "$R/switch.nft" <<'NFT'
+table inet lanunvpn_switch {
+ chain guard {
+  type filter hook forward priority -11; policy accept;
+  iifname "br-lan" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
+  iifname "br-lan" meta nfproto ipv4 counter reject
+  iifname "br-lan" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } return
+  iifname "br-lan" meta nfproto ipv6 counter reject
+ }
+}
+NFT
+  nft -c -f "$R/switch.nft" || return 1
+  printf '%s\n' "$mode" > "$M"
+  nft -f "$R/switch.nft" || { disable; return 1; };;
+ iptables)
+  ! iptables -w 3 -S "$N" >/dev/null 2>&1 || return 1
+  ! ip6tables -w 3 -S "$N6" >/dev/null 2>&1 || return 1
+  printf '%s\n' "$mode" > "$M"
+  iptables -w 3 -N "$N" || return 1
+  ip6tables -w 3 -N "$N6" || return 1
+  for a in $IPSET; do iptables -w 3 -A "$N" -d "$a" -j RETURN || return 1; done
+  iptables -w 3 -A "$N" -j REJECT || return 1
+  for a in fc00::/7 fe80::/10 ff00::/8; do ip6tables -w 3 -A "$N6" -d "$a" -j RETURN || return 1; done
+  ip6tables -w 3 -A "$N6" -j REJECT || return 1
+  iptables -w 3 -I FORWARD 1 -i br-lan -j "$N" || return 1
+  ip6tables -w 3 -I FORWARD 1 -i br-lan -j "$N6" || return 1;;
+ *) return 1;; esac
+ active
+}
+case "${1:-}" in
+ enable) [ ! -e "$M" ] || exit 1; if ! enable; then [ ! -e "$M" ] || disable || true; exit 1; fi;;
+ disable) disable;;
+ active) active;;
+ *) exit 2;; esac

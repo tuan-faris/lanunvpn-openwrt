@@ -1,0 +1,8 @@
+local f=assert(io.open("lib/backend.lua"));local s=f:read("*a");f:close()
+local chunk=assert(s:match("(local function lan_request%(%).-\nend)\nif os.getenv"))
+local env={REMOTE_ADDR="192.168.1.2",HTTP_HOST="192.168.1.1:10101",REQUEST_METHOD="POST",HTTP_ORIGIN="http://192.168.1.1:10101"}
+local fn=assert(load(chunk.."\nreturn lan_request","request","t",{os={getenv=function(k)return env[k] end},tonumber=tonumber,tostring=tostring,LAN_IP="192.168.1.1"}))()
+assert(fn());env.HTTP_ORIGIN="https://evil.example";assert(not fn());env.HTTP_ORIGIN="null";assert(not fn());env.HTTP_ORIGIN=nil;assert(not fn());env.HTTP_REFERER="http://192.168.1.1:10101.evil.example/";assert(not fn());env.HTTP_REFERER="http://192.168.1.1:10101/";assert(fn());env.HTTP_SEC_FETCH_SITE="cross-site";assert(not fn());env.HTTP_SEC_FETCH_SITE=nil;env.REQUEST_METHOD="GET";env.HTTP_REFERER=nil;assert(fn());env.REMOTE_ADDR="8.8.8.8";assert(not fn());env.REMOTE_ADDR="192.168.1.2";env.HTTP_HOST="evil.example";assert(not fn());print("HTTP LAN, origin, referer and cross-site checks passed")
+local alt={REMOTE_ADDR='192.168.8.42',HTTP_HOST='192.168.8.1:10101',REQUEST_METHOD='POST',HTTP_ORIGIN='http://192.168.8.1:10101'}
+local other=assert(load(chunk..'\nreturn lan_request','request','t',{os={getenv=function(k)return alt[k] end},tonumber=tonumber,tostring=tostring,LAN_IP='192.168.8.1'}))()
+assert(other());alt.REMOTE_ADDR='192.168.1.42';assert(not other());alt.REMOTE_ADDR='192.168.8.042';assert(not other());alt.REMOTE_ADDR='192.168.8.42';alt.HTTP_HOST='192.168.1.1:10101';assert(not other());print('Alternative private /24 subnet and canonical address checks passed')

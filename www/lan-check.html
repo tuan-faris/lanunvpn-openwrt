@@ -1,0 +1,22 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>GhostChain LAN verification</title>
+<style>body{font:15px system-ui;background:#0b141a;color:#e1edf2;max-width:720px;margin:36px auto;padding:16px}h1{color:#ebc46c;font-size:23px}section{border:1px solid #34515c;border-radius:10px;background:#111f27;padding:16px;margin:12px 0}button{background:#e9c36e;color:#10202b;border:0;border-radius:6px;padding:12px;font-weight:bold}button:disabled{opacity:.45}a{color:#63d5df}pre{white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6}.sub{color:#a3b7bf}</style>
+<h1>GhostChain · LAN verification</h1><section><p>Measure the IPv4 address of this browser before, during and after a 90-second routing trial. TCP uses the public exit, DNS uses the primary VPN; public IPv6 and non-DNS UDP are blocked during the trial. The test uses Cloudflare HTTPS trace in a separate browser tab and sends no credentials. Do not use sensitive services through a public proxy.</p><button id="run">Run 90-second LAN trial</button> <a href="./">Dashboard</a></section><section><strong>Live test record</strong><pre id="log" aria-live="polite">Ready. Use a browser connected to the AW1000 LAN.</pre><p class="sub">The trial automatically rolls back. Compare the trace ip and loc with the expected exit. The trace ts (Unix seconds) must fall within the active trial window recorded below. A later trace does not prove the LAN route.</p></section>
+<script>
+"use strict";
+const log=document.getElementById("log"),btn=document.getElementById("run");
+function note(s){log.textContent+="\n"+new Date().toLocaleTimeString()+"  "+s;}
+async function api(action,extra={}){const response=await fetch("./cgi-bin/api",{method:action?"POST":"GET",headers:{"Content-Type":"application/json"},body:action?JSON.stringify({action,...extra}):undefined,cache:"no-store",signal:AbortSignal.timeout(40000)});const d=await response.json();if(!response.ok||d.error)throw Error(d.error||"Router API unavailable");return d}
+const pause=ms=>new Promise(r=>setTimeout(r,ms));
+btn.onclick=async()=>{btn.disabled=true;log.textContent="Starting…";let win=window.open("about:blank","ghostchain-trace-"+Date.now());if(!win){note("Allow the verification tab and try again; no route changed.");btn.disabled=false;return}try{
+let d=await api();if(!d.running||!d.global_exit||d.router_routing)throw Error("Start selected public exit in local-only mode; do not run over an existing LAN route.");
+if(!d.route_ready)d=await api("route_prepare",{profile:"compat"});if(d.route_profile!=="compat")throw Error("Expected TCP / DNS compatibility mode.");
+d=await api("route_enable");if(!d.router_routing||d.route_trial==null)throw Error("Trial not armed");
+let expected=d.route_proof?.ip||d.global_exit.ip,now=Math.floor(Date.now()/1000);
+note("Trial active · expected exit "+expected+" · "+d.global_exit.country+" · DNS "+(d.route_proof?.dns?"verified":"unknown"));
+note("Trace start Unix "+now+" · trial ends approximately "+(now+d.route_trial));
+win.location="https://1.1.1.1/cdn-cgi/trace?ghostchain="+now;
+note("Trace tab opened. Check ip, loc and ts in that tab.");
+for(let i=0;i<28;i++){await pause(4000);let b=await api();if(!b.router_routing){note("Rollback confirmed: "+(b.route_notice||"LAN route inactive")+" · Unix "+Math.floor(Date.now()/1000));return}}
+note("Trial still reported active; check Routing & DNS.");
+}catch(e){note("Stopped: "+e.message);try{if(win.location.href==="about:blank")win.close()}catch(_){} }finally{btn.disabled=false}};
+</script></html>

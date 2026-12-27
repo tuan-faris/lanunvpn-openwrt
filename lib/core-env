@@ -1,0 +1,13 @@
+#!/bin/sh
+# Go runtime tuning, soft limits only. Settings take effect at next core start.
+# No ulimit / SIGKILL / global sysctl.
+mode="$(cat /etc/lanunvpn/performance.mode 2>/dev/null)"
+case "$mode" in eco|balanced|performance) ;; *) mode=balanced;; esac
+available="$(awk '/^MemAvailable:/ {print int($2/1024);exit}' /proc/meminfo)"
+case "$available" in ''|*[!0-9]*) mode=eco;; *) [ "$available" -ge 256 ] || mode=eco;; esac
+case "$mode" in
+ eco) export GOGC=50 GOMEMLIMIT=48MiB;;
+ balanced) export GOGC=80 GOMEMLIMIT=80MiB;;
+ performance) export GOGC=100 GOMEMLIMIT=112MiB;;
+esac
+exec "$@"

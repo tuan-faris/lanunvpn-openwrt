@@ -1,0 +1,30 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+D=/etc/lanunvpn; P=/usr/libexec/lanunvpn-independent
+umask 077
+fail(){ echo "LanunVPN: $*" >&2; exit 1; }
+lan_ip=$(ip -4 addr show dev br-lan 2>/dev/null | awk '/inet / { if ($2 ~ /\/24$/) {sub(/\/24$/, "", $2); print $2} }')
+printf '%s\n' "$lan_ip" | awk -F. 'NF==4 && $1~/^[0-9]+$/ && $2~/^[0-9]+$/ && $3~/^[0-9]+$/ && $4~/^[0-9]+$/ && $2<=255 && $3<=255 && $4>=1 && $4<=254 && ($1==10 || ($1==172 && $2>=16 && $2<=31) || ($1==192 && $2==168)) {n++} END{exit !(NR==1 && n==1)}' || fail 'Unsupported LAN address.'
+command -v xray >/dev/null 2>&1 || fail 'xray-core missing from firmware feed.'
+command -v sing-box >/dev/null 2>&1 || fail 'sing-box missing from firmware feed.'
+/usr/bin/lua -e 'require("luci.jsonc");require("nixio");assert(loadfile("/usr/libexec/lanunvpn-independent/backend.lua"));assert(loadfile("/usr/libexec/lanunvpn-independent/subscription.lua"))' || fail 'Lua dependencies unavailable.'
+mkdir -p "$D" "$P/cores" /tmp/lanunvpn
+chmod 700 "$D" "$P" "$P/cores" /tmp/lanunvpn
+[ -e "$D/nodes.json" ] || printf '%s\n' '{"nodes":[],"selected":""}' > "$D/nodes.json"
+[ -e "$D/automation.json" ] || printf '%s\n' '{"auto_start":false,"auto_switch":false,"adblock":false,"backup":[],"chain":""}' > "$D/automation.json"
+printf '%s\n' "$lan_ip" > "$D/lan-ip.new"; mv "$D/lan-ip.new" "$D/lan-ip"
+ln -sf "$(command -v xray)" "$P/cores/xray"
+ln -sf "$(command -v sing-box)" "$P/cores/sing-box"
+if command -v strxcore >/dev/null 2>&1; then ln -sf "$(command -v strxcore)" "$P/cores/strxcore"; fi
+# Check firewall backend before enabling any console services.
+"$P/route-rules" detect || fail 'Unsupported firewall stack.'
+# Mark before starting services so a failed web start may be repaired by reinstall.
+touch "$D/.package-managed"
+/etc/init.d/lanunvpn-web enable
+/etc/init.d/lanunvpn-web restart || fail 'Web console did not start; inspect logread.'
+/etc/init.d/lanunvpn-health enable
+/etc/init.d/lanunvpn-health restart
+/etc/init.d/lanunvpn-boot enable
+# No VPN is connected by installation; auto-start remains an opt-in preference.
+echo "LanunVPN installed: http://$lan_ip:10101/ (trusted LAN only; no password)."

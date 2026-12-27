@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=94
+STOP=11
+start_service() {
+  lan_ip=$(cat /etc/lanunvpn/lan-ip 2>/dev/null || echo 192.168.1.1)
+  case "$lan_ip" in ""|*[!0-9.]*) return 1;; esac
+  ip -4 addr show br-lan | grep -Fq "inet $lan_ip/24 " || return 1
+  mkdir -p /tmp/lanunvpn
+  chmod 700 /tmp/lanunvpn
+  procd_open_instance
+  procd_set_param command /usr/sbin/uhttpd -f -p "$lan_ip:10101" -h /usr/share/lanunvpn/www -I index.html -S -D -R -x /cgi-bin -n 2 -N 12 -t 240
+  procd_set_param stdout 0
+  procd_set_param stderr 0
+  procd_close_instance
+}

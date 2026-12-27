@@ -1,0 +1,122 @@
+#!/bin/sh
+# Dual-stack TPROXY, owned rules only; no UCI, offload, or GhostRoute edits.
+set -eu
+R=/tmp/lanunvpn
+T=219
+P=1100
+MARK=0x40000000
+MASK=0x40000000
+MODE="$R/full.mode"
+NAT=LANUNVPN5_TP
+FWD=LANUNVPN5_GUARD
+V4='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4'
+V6='::/128 ::1/128 fc00::/7 fe80::/10 ff00::/8'
+backend(){ /usr/libexec/lanunvpn-independent/route-rules detect; }
+owned(){ cat "$MODE" 2>/dev/null || true; }
+reserve(){
+ for f in -4 -6; do
+  if ip "$f" rule show | grep -Eq "^$P:|lookup $T( |$)|fwmark 0x40000000"; then echo 'Policy routing slot already occupied';return 1;fi
+  if [ -n "$(ip "$f" route show table "$T" 2>/dev/null || true)" ]; then echo 'Routing table occupied';return 1;fi
+ done
+}
+policy_add(){
+ ip -4 route add local 0.0.0.0/0 dev lo table "$T" &&
+ ip -6 route add local ::/0 dev lo table "$T" &&
+ ip -4 rule add pref "$P" fwmark "$MARK/$MASK" table "$T" &&
+ ip -6 rule add pref "$P" fwmark "$MARK/$MASK" table "$T"
+}
+policy_del(){
+ ip -4 rule del pref "$P" fwmark "$MARK/$MASK" table "$T" 2>/dev/null || true
+ ip -6 rule del pref "$P" fwmark "$MARK/$MASK" table "$T" 2>/dev/null || true
+ ip -4 route del local 0.0.0.0/0 dev lo table "$T" 2>/dev/null || true
+ ip -6 route del local ::/0 dev lo table "$T" 2>/dev/null || true
+}
+make_nft(){
+ cat > "$R/full.nft" <<'NFT'
+table inet lanunvpn_full {
+ chain intercept {
+  type filter hook prerouting priority -145; policy accept;
+  iifname "br-lan" meta l4proto { tcp, udp } th dport 53 counter tproxy to :12392 meta mark set meta mark | 0x40000000 accept
+  iifname "br-lan" fib daddr type local return
+  iifname "br-lan" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
+  iifname "br-lan" ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
+  iifname "br-lan" meta nfproto ipv4 meta l4proto tcp counter tproxy ip to :12391 meta mark set meta mark | 0x40000000 accept
+  iifname "br-lan" meta nfproto ipv4 meta l4proto udp counter tproxy ip to :12391 meta mark set meta mark | 0x40000000 accept
+  iifname "br-lan" meta nfproto ipv6 meta l4proto tcp counter tproxy ip6 to :12391 meta mark set meta mark | 0x40000000 accept
+  iifname "br-lan" meta nfproto ipv6 meta l4proto udp counter tproxy ip6 to :12391 meta mark set meta mark | 0x40000000 accept
+ }
+ chain guard {
+  type filter hook forward priority -10; policy accept;
+  iifname "br-lan" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
+  iifname "br-lan" ip6 daddr { ::/128, ::1/128, fc00::/7, fe80::/10, ff00::/8 } return
+  iifname "br-lan" counter reject
+ }
+ # Wildcard listening ports are not publicly accessible from WAN.
+ chain protect {
+  type filter hook input priority -20; policy accept;
+  iifname != "br-lan" iifname != "lo" meta l4proto { tcp, udp } th dport { 12391,12392 } drop
+  iifname "br-lan" meta l4proto { tcp, udp } th dport { 12391,12392 } meta mark & 0x40000000 == 0 drop
+ }
+}
+NFT
+ if [ "${LANUN_PROFILE:-$(cat "$R/route.profile" 2>/dev/null || true)}" = udp4 ]; then sed -i '/meta nfproto ipv6.*tproxy ip6/d' "$R/full.nft";fi
+}
+protect(){
+ [ "$(backend)" = nftables ] || return 1
+ [ ! -e "$R/full.protect" ] || return 1
+ nft list table inet lanunvpn_listener >/dev/null 2>&1 && return 1
+ cat > "$R/full-protect.nft" <<'NFT'
+table inet lanunvpn_listener {
+ chain input {
+  type filter hook input priority -21; policy accept;
+  iifname != "br-lan" iifname != "lo" meta l4proto { tcp, udp } th dport { 12391,12392 } drop
+  iifname "br-lan" meta l4proto { tcp, udp } th dport { 12391,12392 } meta mark & 0x40000000 == 0 drop
+ }
+}
+NFT
+ nft -c -f "$R/full-protect.nft" && nft -f "$R/full-protect.nft" || return 1
+ touch "$R/full.protect"
+}
+unprotect(){
+ [ -f "$R/full.protect" ] || return 0
+ nft delete table inet lanunvpn_listener 2>/dev/null || true
+ rm -f "$R/full.protect"
+}
+check(){
+ [ "$(backend)" = nftables ] || { echo 'Full mode requires nftables on this device; use TCP/DNS for legacy firewall3'; return 1; }
+ [ ! -e "$MODE" ] || return 1
+ nft list table inet lanunvpn_full >/dev/null 2>&1 && { echo 'Full table exists';return 1; }
+ reserve || return 1
+ make_nft
+ nft -c -f "$R/full.nft"
+}
+ready(){
+ l=$(netstat -lntup 2>/dev/null)
+ for port in 12391 12392; do
+  printf '%s\n' "$l" | grep -Eq "^tcp.*:$port " || return 1
+  printf '%s\n' "$l" | grep -Eq "^udp.*:$port " || return 1
+ done
+ printf '%s\n' "$l" | grep -q '127.0.0.1:10883 '
+}
+active(){
+ [ "$(owned)" = nftables ] &&
+ nft list table inet lanunvpn_full >/dev/null 2>&1 &&
+ ip -4 rule show | grep -Eq "^$P:.*lookup $T( |$)" &&
+ ip -6 rule show | grep -Eq "^$P:.*lookup $T( |$)"
+}
+disable(){
+ [ "$(owned)" = nftables ] || return 0
+ nft delete table inet lanunvpn_full 2>/dev/null || true
+ policy_del
+ rm -f "$MODE"
+}
+enable(){
+ ready || return 1
+ check || return 1
+ printf '%s\n' nftables > "$MODE"
+ policy_add || { disable;return 1; }
+ nft -f "$R/full.nft" || { disable;return 1; }
+ active || { disable;return 1; }
+}
+case "${1:-}" in
+ check) check;; protect) protect;; unprotect) unprotect;; ready) ready;; active) active;; enable) enable;; disable) disable;; *) exit 2;; esac

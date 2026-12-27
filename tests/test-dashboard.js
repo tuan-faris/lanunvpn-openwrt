@@ -1,0 +1,12 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const s=fs.readFileSync(__dirname+'/../www/index.html','utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+const helpers=s.slice(s.indexOf("const iconPaths="),s.indexOf("async function api("));
+const code=s.slice(s.indexOf('function primaryReady(d)'),s.indexOf('function openPicker('));
+const c={busy:false,globalScan:null,stats:{lan_tx:10,lan_rx:1},esc:String,exitConfig:d=>d.global_exit,publicProof:d=>d.route_proof,clock:()=> '00:01:00',countryName:x=>x,persistentExit:d=>({cfg:d.global_exit,proof:d.route_proof,country:d.route_proof?.country,ip:d.route_proof?.ip,verified:!!d.route_proof?.ok}),button:(x,op)=>'<button data-action="'+op+'">'+x+'</button>',graph:()=>'<svg></svg>',rate:String,gb:String,historyTX:[],historyRX:[],latencyFor:()=> '32 ms'};
+vm.createContext(c);vm.runInContext(helpers+"\n"+code,c);
+const n={id:'n',name:'test',protocol:'vless',transport:'ws',core:'strxcore'};
+const d={active:n,running:true,router_routing:true,global_exit:{country:'JP'},subscription:{installed:true,countries:[{country:'JP'}]},route_proof:{ok:true,ms:123,dns:true,dns_exit:true,country:'JP',ip:'203.0.113.42'},system:{lan_rx:1,lan_tx:2}};
+let h=c.dashboard(d,n,'CONNECTED');for(let t of ['DOUBLE VPN','PRIMARY VPN','SECONDARY VPN','id="choosePrimary"','id="chooseSecondary"','DNS via secondary','123','data-action="stop"'])assert(h.includes(t),t);
+assert(!h.includes('id="chooseSecondary" disabled'));assert(!h.includes('Tunnel map'));assert(!h.includes('id="choosePrimary" disabled'));
+let off={...d,running:false,router_routing:false,global_exit:null,route_proof:null};let k=c.dashboard(off,n,'DISCONNECTED');assert(k.includes('data-action="start"'));assert(k.includes('id="chooseSecondary" disabled'));assert(k.includes('Connect primary VPN first'));assert(k.includes('Primary only'));
+assert(s.includes('const pages=["Dashboard","Nodes","Auto Switch","Settings"]'));assert(s.includes('operate("primary_select",{id})'));assert(s.includes('!$("pickDialog").open'));console.log('Adaptive dashboard, flags, online picker and offline lock passed');

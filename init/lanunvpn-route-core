@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=96
+STOP=9
+start_service(){
+ local core
+ [ -r /tmp/lanunvpn/route-core.json ] || return 1
+ case "$(cat /tmp/lanunvpn/route-core.type)" in
+  xray) core=/usr/libexec/lanunvpn-independent/cores/xray;;
+  strxcore) core=/usr/libexec/lanunvpn-independent/cores/strxcore;;
+  *) return 1;;
+ esac
+ [ -x "$core" ] || return 1
+ procd_open_instance core
+ procd_set_param command /usr/libexec/lanunvpn-independent/core-env "$core" run -c /tmp/lanunvpn/route-core.json
+ procd_set_param stdout 0
+ procd_set_param stderr 0
+ procd_close_instance
+ procd_open_instance watchdog
+ procd_set_param command /usr/libexec/lanunvpn-independent/route-rules watch
+ procd_set_param respawn 3600 2 5
+ procd_close_instance
+}
+stop_service(){
+ /usr/libexec/lanunvpn-independent/route-rules disable
+}

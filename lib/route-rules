@@ -1,0 +1,178 @@
+#!/bin/sh
+# Owned, reversible LAN routing. Never edits UCI, fw4/firewall3 config or GhostRoute.
+set -eu
+R=/tmp/lanunvpn
+MODE="$R/route.mode"
+FULL=/usr/libexec/lanunvpn-independent/full-rules
+DEAD="$R/route.deadline"
+LAN=br-lan
+LAN_IP=$(cat /etc/lanunvpn/lan-ip 2>/dev/null || echo 192.168.1.1)
+case "$LAN_IP" in ""|*[!0-9.]*) exit 1;; esac
+NAT=LANUNVPN_NAT
+FWD=LANUNVPN_FWD
+FWD6=LANUNVPN6_FWD
+DNS6=LANUNVPN6_DNS
+STRICT="$R/route.strict-dns"
+IPSET='0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 224.0.0.0/4 240.0.0.0/4'
+detect(){
+ if command -v nft >/dev/null 2>&1 && nft list table inet fw4 >/dev/null 2>&1; then echo nftables
+ elif command -v fw3 >/dev/null 2>&1 && command -v iptables >/dev/null 2>&1 && command -v ip6tables >/dev/null 2>&1 && iptables -w 3 -t nat -S >/dev/null 2>&1 && ip6tables -w 3 -S >/dev/null 2>&1; then echo iptables
+ else echo unsupported; return 1; fi
+}
+owned_mode(){ cat "$MODE" 2>/dev/null || true; }
+active(){
+ case "$(owned_mode)" in
+ full-nftables) "$FULL" active && echo nftables;;
+ nftables) nft list table inet lanunvpn_route >/dev/null 2>&1 && { [ ! -f "$STRICT" ] || nft list chain inet lanunvpn_route dns6_input >/dev/null 2>&1; } && echo nftables;;
+ iptables) iptables -w 3 -t nat -C PREROUTING -i "$LAN" -j "$NAT" >/dev/null 2>&1 && iptables -w 3 -C FORWARD -i "$LAN" -j "$FWD" >/dev/null 2>&1 && ip6tables -w 3 -C FORWARD -i "$LAN" -j "$FWD6" >/dev/null 2>&1 && { [ ! -f "$STRICT" ] || ip6tables -w 3 -C INPUT -i "$LAN" -j "$DNS6" >/dev/null 2>&1; } && echo iptables;;
+ *) return 1;;
+ esac
+}
+disable(){
+ case "$(owned_mode)" in
+ full-nftables) "$FULL" disable;;
+ nftables) nft delete table inet lanunvpn_route 2>/dev/null || true;;
+ iptables)
+  while iptables -w 3 -t nat -C PREROUTING -i "$LAN" -j "$NAT" >/dev/null 2>&1; do iptables -w 3 -t nat -D PREROUTING -i "$LAN" -j "$NAT" || break; done
+  while iptables -w 3 -C FORWARD -i "$LAN" -j "$FWD" >/dev/null 2>&1; do iptables -w 3 -D FORWARD -i "$LAN" -j "$FWD" || break; done
+  while ip6tables -w 3 -C FORWARD -i "$LAN" -j "$FWD6" >/dev/null 2>&1; do ip6tables -w 3 -D FORWARD -i "$LAN" -j "$FWD6" || break; done
+  if [ -f "$STRICT" ]; then
+   while ip6tables -w 3 -C INPUT -i "$LAN" -j "$DNS6" >/dev/null 2>&1; do ip6tables -w 3 -D INPUT -i "$LAN" -j "$DNS6" || break; done
+   ip6tables -w 3 -F "$DNS6" 2>/dev/null || true; ip6tables -w 3 -X "$DNS6" 2>/dev/null || true
+  fi
+  iptables -w 3 -t nat -F "$NAT" 2>/dev/null || true; iptables -w 3 -t nat -X "$NAT" 2>/dev/null || true
+  iptables -w 3 -F "$FWD" 2>/dev/null || true; iptables -w 3 -X "$FWD" 2>/dev/null || true
+  ip6tables -w 3 -F "$FWD6" 2>/dev/null || true; ip6tables -w 3 -X "$FWD6" 2>/dev/null || true;;
+ esac
+ rm -f "$MODE" "$DEAD" "$STRICT"
+ "$FULL" disable 2>/dev/null || true
+}
+conflict(){
+ # Known transparent controllers must not be stacked.
+ netstat -lntp 2>/dev/null | grep -Eq ':(12379|12380|12381|12382) ' && return 0
+ if command -v nft >/dev/null 2>&1; then
+  nft list tables 2>/dev/null | grep -Eiq 'ghostroute|passwall|openclash|opentunnel|ssrplus' && return 0
+ fi
+ if command -v iptables >/dev/null 2>&1; then
+  iptables -w 3 -t nat -S PREROUTING 2>/dev/null | grep -Eiq 'ghostroute|passwall|PSW|openclash|opentunnel|ssrplus' && return 0
+ fi
+ return 1
+}
+ready(){
+ case "$(cat "$R/route.profile" 2>/dev/null || true)" in full|udp4) "$FULL" ready; return;; esac
+ l=$(netstat -lntup 2>/dev/null)
+ printf '%s\n' "$l" | grep -Fq "$LAN_IP:12389 " &&
+ printf '%s\n' "$l" | grep -E "^tcp" | grep -Fq "$LAN_IP:12390 " &&
+ printf '%s\n' "$l" | grep -E "^udp" | grep -Fq "$LAN_IP:12390 " &&
+ printf '%s\n' "$l" | grep -q '127.0.0.1:10883 '
+}
+nft_enable(){
+ nft list table inet lanunvpn_route >/dev/null 2>&1 && { echo 'Existing LANUNVPN table: refusing takeover'; return 1; }
+ cat > "$R/route.nft" <<'NFT'
+table inet lanunvpn_route {
+ chain intercept {
+  type nat hook prerouting priority -105; policy accept;
+  iifname "br-lan" meta nfproto ipv4 udp dport 53 counter redirect to :12390
+  iifname "br-lan" meta nfproto ipv4 tcp dport 53 counter redirect to :12390
+  iifname "br-lan" fib daddr type local return
+  iifname "br-lan" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
+  iifname "br-lan" meta nfproto ipv4 meta l4proto tcp counter redirect to :12389
+ }
+ chain guard {
+  type filter hook forward priority -10; policy accept;
+  iifname "br-lan" ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/4, 240.0.0.0/4 } return
+  iifname "br-lan" meta nfproto ipv4 counter reject
+  iifname "br-lan" ip6 daddr { fc00::/7, fe80::/10, ff00::/8 } return
+  iifname "br-lan" meta nfproto ipv6 counter reject
+ }
+}
+NFT
+ if [ -f "$STRICT" ]; then
+  # LAN IPv6 DNS to a local router or ULA resolver must not bypass the IPv4 DoH bridge.
+  sed -i '/iifname "br-lan" ip6 daddr/i\  iifname "br-lan" meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 counter reject' "$R/route.nft"
+  sed -i '$d' "$R/route.nft"
+  cat >> "$R/route.nft" <<'NFT6'
+ chain dns6_input {
+  type filter hook input priority -10; policy accept;
+  iifname "br-lan" meta nfproto ipv6 meta l4proto { tcp, udp } th dport 53 counter reject
+ }
+}
+NFT6
+ fi
+ nft -c -f "$R/route.nft" || return 1
+ printf '%s\n' nftables > "$MODE"
+ nft -f "$R/route.nft" || { disable; return 1; }
+}
+ipt_enable(){
+ # Refuse to claim names not created by this installation.
+ if iptables -w 3 -t nat -S "$NAT" >/dev/null 2>&1 || iptables -w 3 -S "$FWD" >/dev/null 2>&1 || ip6tables -w 3 -S "$FWD6" >/dev/null 2>&1; then echo 'Existing LANUNVPN chains: refusing takeover'; return 1; fi
+ if [ -f "$STRICT" ] && ip6tables -w 3 -S "$DNS6" >/dev/null 2>&1; then echo 'Existing IPv6 DNS chain: refusing takeover'; return 1; fi
+ printf '%s\n' iptables > "$MODE"
+ iptables -w 3 -t nat -N "$NAT" || return 1
+ iptables -w 3 -N "$FWD" || return 1
+ ip6tables -w 3 -N "$FWD6" || return 1
+ iptables -w 3 -t nat -A "$NAT" -p udp --dport 53 -j REDIRECT --to-ports 12390 || return 1
+ iptables -w 3 -t nat -A "$NAT" -p tcp --dport 53 -j REDIRECT --to-ports 12390 || return 1
+ for addr in $IPSET; do
+  iptables -w 3 -t nat -A "$NAT" -d "$addr" -j RETURN || return 1
+  iptables -w 3 -A "$FWD" -d "$addr" -j RETURN || return 1
+ done
+ iptables -w 3 -t nat -A "$NAT" -p tcp -j REDIRECT --to-ports 12389 || return 1
+ iptables -w 3 -A "$FWD" -j REJECT || return 1
+ if [ -f "$STRICT" ]; then
+  ip6tables -w 3 -N "$DNS6" || return 1
+  for proto in tcp udp; do
+   ip6tables -w 3 -A "$DNS6" -p "$proto" --dport 53 -j REJECT || return 1
+   ip6tables -w 3 -A "$FWD6" -p "$proto" --dport 53 -j REJECT || return 1
+  done
+  ip6tables -w 3 -I INPUT 1 -i "$LAN" -j "$DNS6" || return 1
+ fi
+ for addr in fc00::/7 fe80::/10 ff00::/8; do ip6tables -w 3 -A "$FWD6" -d "$addr" -j RETURN || return 1; done
+ ip6tables -w 3 -A "$FWD6" -j REJECT || return 1
+ iptables -w 3 -t nat -I PREROUTING 1 -i "$LAN" -j "$NAT" || return 1
+ iptables -w 3 -I FORWARD 1 -i "$LAN" -j "$FWD" || return 1
+ ip6tables -w 3 -I FORWARD 1 -i "$LAN" -j "$FWD6" || return 1
+}
+uptime_int(){ cut -d. -f1 /proc/uptime; }
+enable(){
+ [ ! -e "$MODE" ] || { echo 'Routing already enabled or stale state'; return 1; }
+ ip -4 addr show dev "$LAN" | grep -Fq "inet $LAN_IP/24 " || { echo 'Unsupported LAN address'; return 1; }
+ conflict && { echo 'Another transparent proxy is active'; return 1; }
+ ready || { echo 'Router-mode listeners not ready'; return 1; }
+ m=$(detect) || return 1
+ rm -f "$STRICT"
+ if [ "$(jsonfilter -i "$R/route-core.json" -e '@.routing.rules[0].outboundTag' 2>/dev/null || true)" = secondary-dns ]; then
+  : > "$STRICT"
+ fi
+ # Arm rollback before changes. The route watchdog is running independently.
+ printf '%s\n' "$(( $(uptime_int) + 90 ))" > "$DEAD"
+ touch "$R/route.installing"; trap 'rm -f "$R/route.installing"' EXIT
+ if [ "$(cat "$R/route.profile" 2>/dev/null || true)" = full ] || [ "$(cat "$R/route.profile" 2>/dev/null || true)" = udp4 ]; then
+  printf "%s\n" full-nftables > "$MODE"
+  "$FULL" enable || { disable; return 1; }
+ elif [ "$m" = nftables ]; then nft_enable || { disable; return 1; }
+ else ipt_enable || { disable; return 1; }; fi
+ active || { disable; return 1; }
+}
+commit(){
+ active >/dev/null || return 1
+ [ -f "$DEAD" ] || return 1
+ [ "$(uptime_int)" -lt "$(cat "$DEAD")" ] || { disable; return 1; }
+ rm -f "$DEAD"
+}
+watch(){
+ while :; do
+  if [ -f "$DEAD" ] && [ "$(uptime_int)" -ge "$(cat "$DEAD")" ]; then
+   disable; rm -f "$R/route.installing"; echo "LanunVPN trial expired; default LAN restored" > "$R/route.notice"
+  elif [ -e "$MODE" ] && [ ! -e "$R/route.installing" ]; then
+   if ! active >/dev/null || ! ready || conflict || ! netstat -lntp 2>/dev/null | grep -q '127.0.0.1:10881 '; then
+    disable; echo 'LanunVPN route safety rollback' > "$R/route.notice"
+   elif [ -f "$DEAD" ] && [ "$(uptime_int)" -ge "$(cat "$DEAD")" ]; then
+    disable; echo 'LanunVPN trial expired; default LAN restored' > "$R/route.notice"
+   fi
+  fi
+  sleep 2
+ done
+}
+case "${1:-}" in
+ detect) detect;; active) active;; enable) enable;; disable) disable;; commit) commit;; ready) ready;; conflict) conflict;; watch) watch;; *) exit 2;; esac

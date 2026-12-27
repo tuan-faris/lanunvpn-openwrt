@@ -1,0 +1,23 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const src=fs.readFileSync('www/index.html','utf8');
+const code=src.slice(src.indexOf('const importDefaults='),src.indexOf('$("parseUri").onclick'));
+const fields=new Map();
+const form={elements:{namedItem(k){if(!fields.has(k))fields.set(k,{value:k==='core'?'strxcore':''});return fields.get(k);}}};
+const uri={value:'',focus(){this.focused=true}},dlg={open:true},err={textContent:''},paste={disabled:false};
+const els={nodeForm:form,uri,nodeDialog:dlg,nodeError:err,pasteUri:paste};
+const link='vless://00000000-0000-4000-8000-000000000001@192.0.2.1:443?security=tls&type=ws&path=%2Ffoo#Fixture';
+let read=()=>Promise.resolve(link);const ctx=vm.createContext({URL,TextDecoder,Uint8Array,atob,busy:false,editId:null,dialogEpoch:1,$:id=>els[id],openNode:()=>{dlg.open=true;ctx.dialogEpoch++},message:(m)=>{err.textContent=m},navigator:{clipboard:{readText:()=>read()}}});
+vm.runInContext(code+';this.applyImportedLink=applyImportedLink;this.importClipboard=importClipboard;',ctx);
+(async()=>{
+ await ctx.importClipboard(true);
+ assert.equal(fields.get('core').value,'strxcore');assert.equal(fields.get('path').value,'/foo');assert.equal(fields.get('name').value,'Fixture');
+ assert.equal(uri.value,link);assert(!paste.disabled);assert(err.textContent.includes('Review and save'));
+ fields.get('core').value='xray';ctx.applyImportedLink(link);assert.equal(fields.get('core').value,'xray');
+ ctx.applyImportedLink(link+'\n'+link);assert.equal(fields.get('name').value,'Fixture');
+ const other=link.replace('192.0.2.1','192.0.2.2').replace('Fixture','Other');
+ ctx.applyImportedLink(Buffer.from(link+'\r\n'+other).toString('base64url'));assert.equal(fields.get('name').value,'Fixture');
+ assert.throws(()=>ctx.applyImportedLink('not a VPN link'));
+ read=()=>Promise.reject(Error('denied'));await ctx.importClipboard(false);assert(err.textContent.includes('parse automatically'));assert(uri.focused);
+ let resolve;read=()=>new Promise(r=>resolve=r);let pending=ctx.importClipboard(false);ctx.dialogEpoch++;resolve(link.replace('Fixture','Outdated'));await pending;assert.equal(fields.get('name').value,'Fixture');
+ console.log('Clipboard parse, STRXCore default, saved core choice, denial fallback, and stale read protection passed.');
+})().catch(e=>{console.error(e);process.exitCode=1});

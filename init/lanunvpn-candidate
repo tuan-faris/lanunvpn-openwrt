@@ -1,0 +1,18 @@
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+START=98
+STOP=7
+start_service(){
+ local core
+ case "$(cat /tmp/lanunvpn/switch-candidate.type 2>/dev/null)" in
+ strxcore) core=/usr/libexec/lanunvpn-independent/cores/strxcore;;
+ xray) core=/usr/libexec/lanunvpn-independent/cores/xray;;
+ *) return 1;;
+ esac
+ [ -r /tmp/lanunvpn/switch-candidate.json ] || return 1
+ procd_open_instance
+ procd_set_param command /usr/libexec/lanunvpn-independent/core-env "$core" run -c /tmp/lanunvpn/switch-candidate.json
+ procd_set_param stdout 0
+ procd_set_param stderr 0
+ procd_close_instance
+}

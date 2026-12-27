@@ -1,0 +1,13 @@
+const fs=require('fs'),vm=require('vm'),assert=require('assert');
+const s=fs.readFileSync('www/index.html','utf8').match(/<script>([\s\S]*?)<\/script>/)[1];
+const ctx={esc:String,countryName:x=>x,publicProof:d=>d.proof,exitConfig:d=>d.global_exit||d.chain_exit,localStorage:{getItem:()=>null,setItem:()=>{}},latency:{}};
+vm.createContext(ctx);vm.runInContext(s.slice(s.indexOf("const iconPaths="),s.indexOf("async function api(")),ctx);
+const n={id:"primary",name:"test",host:"server",port:80};
+assert(ctx.flag("JP").includes("<svg"));assert(ctx.flag("SG").includes("<svg"));assert(ctx.flag(null).includes("Country not verified"));
+ctx.syncFlags({running:true,active:n,proof:{ok:true,country:"SG"}});
+assert.equal(ctx.nodeCountry({},n),"SG");
+ctx.syncFlags({running:true,active:n,proof:{ok:true,country:"JP"},global_exit:{country:"JP"}});
+assert.equal(ctx.nodeCountry({},n),"SG","secondary IP must not overwrite primary flag");
+ctx.latency["backup"]={ok:true,country:"MY"};assert.equal(ctx.nodeCountry({}, {id:"backup"}),"MY");
+ctx.forgetFlag(n.id);assert.equal(ctx.nodeCountry({},n),"");
+console.log("SVG flags, unknown state, cached primary country, chain isolation and node ping passed.");

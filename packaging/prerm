@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+[ -z "${IPKG_INSTROOT:-}" ] || exit 0
+# Removing/upgrading must never orphan LAN rules. Refuse if VPN still active.
+[ ! -e /tmp/lanunvpn/action.lock ] && [ ! -e /tmp/lanunvpn/switch.guard ] || { echo 'Stop LanunVPN first.' >&2; exit 1; }
+[ -z "$(cat /tmp/lanunvpn/route.mode 2>/dev/null || true)" ] || { echo 'Stop LanunVPN first.' >&2; exit 1; }
+for role in core route-core candidate sing-active sing-candidate; do
+ if ubus call service list "{\"name\":\"lanunvpn-$role\"}" | grep -Eq '"running"[[:space:]]*:[[:space:]]*true'; then echo 'Stop LanunVPN first.' >&2; exit 1; fi
+done
+for role in boot health web; do /etc/init.d/lanunvpn-$role stop >/dev/null 2>&1 || true; /etc/init.d/lanunvpn-$role disable >/dev/null 2>&1 || true; done
+# Keep private node data on device; package does not own those files.
+exit 0
