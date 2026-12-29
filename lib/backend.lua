@@ -654,8 +654,9 @@ local function load_subscription(b,d,r,pid)
    local found;for _,k in ipairs(cat.countries) do if k.country==cc then found=k;break end end;check(found,"Country unavailable")
    local n=check(selected(d),"Select primary first")
    local policy=memory_policy()
+   local audit=b.action=="audit_load"
    local cache=parse(read(R.."/subscription-candidates.json"))
-   if not b.force and cache and cache.schema==3 and cache.primary==n.id and cache.country==cc and type(cache.at)=="number" and bootup()>=cache.at and bootup()-cache.at<math.min(600,policy.cache_seconds) and type(cache.entries)=="table" and #cache.entries>0 then
+   if not audit and not b.force and cache and cache.schema==3 and cache.primary==n.id and cache.country==cc and type(cache.at)=="number" and bootup()>=cache.at and bootup()-cache.at<math.min(600,policy.cache_seconds) and type(cache.entries)=="table" and #cache.entries>0 then
     return {count=#cache.entries,country=cc,batch=#cache.entries,vpn_count=cache.vpn_count,cached=true}
    end
    local primary=probe_candidate(d,n,false);check(primary.ok,"Primary VPN probe failed")
@@ -670,6 +671,16 @@ local function load_subscription(b,d,r,pid)
      end
      cfg=nil;collectgarbage("collect")
     end
+   end
+   if audit then
+    local entries={}
+    for i=1,math.min(#au,policy.batch) do entries[i]=au[i] end
+    local token=trim(capture("openssl rand -hex 8"))
+    check(#token==16 and token:match("^%x+$"),"Cannot create audit batch")
+    write(R.."/subscription-audit.json",json.stringify({
+     at=bootup(),token=token,country=cc,primary=n.id,primary_ip=primary.ip,entries=entries
+    }))
+    return {count=#entries,token=token}
    end
    if found.sources and found.sources.Flaafix then
     local body=flaafix_fetch()
@@ -698,6 +709,8 @@ local function action(b)
  if op=="health_sample" then check(not os.getenv("REQUEST_METHOD"),"Local monitor only");sample_health();automation_tick()
  pcall(function() lock(function()
   for _,name in ipairs({"validation.log","route-validation.log","sing-validation.log","route-dns.log","full-check.log","route-apply.log"}) do caplog(R.."/"..name) end
+  local audit=parse(read(R.."/subscription-audit.json"))
+  if audit and bootup()-audit.at>=900 then os.remove(R.."/subscription-audit.json") end
   local c=parse(read(R.."/subscription-candidates.json"))
   if c and type(c.at)=="number" and bootup()-c.at>=900 then
    for _,name in ipairs({"subscription-candidates.json","subscription-results.json","subscription-best.json"}) do os.remove(R.."/"..name) end
@@ -751,7 +764,26 @@ local function action(b)
    write(D.."/automation.json",json.stringify(a))
   elseif op=="subscription_refresh" then
    refresh_catalog()
-  elseif op=="subscription_load" then
+  elseif op=="audit_test" then
+   check(r and listening(pid),"Connect primary VPN first")
+   require_memory("allow_chain_probe")
+   local n=check(selected(d),"Select primary first")
+   local batch=check(parse(read(R.."/subscription-audit.json")),"Load an audit batch first")
+   check(batch.token==b.token and batch.primary==n.id and bootup()>=batch.at and bootup()-batch.at<900,
+    "Audit batch changed or expired")
+   local i=tonumber(b.index)
+   local o=check(i and batch.entries[i],"Invalid audit candidate")
+   local ok,q=pcall(probe_candidate,d,n,sub_exit({outbound=o},n))
+   if i==#batch.entries then os.remove(R.."/subscription-audit.json") end
+   if not ok then return {test={ok=false,reason="Candidate unavailable"}} end
+   local reason
+   if q.dns==false then reason="DNS failed"
+   elseif not q.ok then reason="HTTPS failed"
+   elseif q.country~=batch.country then reason="Exit country mismatch"
+   elseif q.ip==batch.primary_ip then reason="Exit IP matches primary"
+   elseif q.dns~=true or type(q.ms)~="number" then reason="Incomplete proof" end
+   return {test={ok=not reason,ms=q.ms,reason=reason}}
+  elseif op=="subscription_load" or op=="audit_load" then
    return load_subscription(b,d,r,pid)
   elseif op=="subscription_test" or op=="subscription_apply" then
    check(r and listening(pid),"Connect primary VPN first")
