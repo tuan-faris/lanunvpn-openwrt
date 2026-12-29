@@ -269,6 +269,11 @@ dialog{max-height:90dvh;overflow:auto;border-color:#647367;background:linear-gra
 #noticeDialog[data-kind="confirm"] #noticeOK{background:#643a34;border-color:#a6655b;color:#ffe7e2}
 @media(prefers-reduced-motion:reduce){#noticeDialog .notice-mark{animation:none!important}}
 @media(max-width:800px){#noticeDialog{padding:20px 16px 16px;border-radius:13px}.notice-mark{width:46px;height:46px}}
+#trafficHistory svg{display:block;width:100%;height:105px;border-bottom:1px solid var(--line)}
+.audit-spinner{display:inline-block;width:10px;height:10px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;margin-right:6px;animation:spin .8s linear infinite}
+.dashboard-events{list-style:none;margin:0;padding:0}
+.dashboard-events li{padding:8px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+[data-traffic-minutes][aria-pressed="true"]{border-color:var(--cyan);color:var(--cyan)}
 </style></head><body>
 <div class="shell"><aside class="sidebar"><div class="brand"><svg viewBox="0 0 48 48" fill="none"><circle cx="24" cy="24" r="15" stroke="currentColor" stroke-width="3"/><path d="M24 2L29 17L46 24L29 29L24 46L19 29L2 24L19 17Z" fill="currentColor"/><path d="M17 21L24 15L31 21L28 29L24 34L20 29Z" fill="#13232b"/><path d="M19 23L23 25M29 23L25 25" stroke="currentColor" stroke-width="2"/></svg><div>Lanun<em>VPN</em><small>OPENWRT EDITION</small></div></div><nav id="nav"></nav><div class="foot">LAN-only HTTP · :10101</div></aside><main><header class="topbar compact-brand"><div><strong class="phone-title">Lanun<em>VPN</em></strong></div><span class="badge" id="topState">Connecting…</span></header><nav class="mobile" id="mnav"></nav>
 <div id="app"><div class="appbar"><b id="pageTitle">Dashboard</b></div><div id="page"></div></div>
@@ -383,6 +388,120 @@ function restoreSelection(d){if(restoredSelection)return;restoredSelection=true;
 function setCountry(c){globalCountry=c;globalScan=null;try{localStorage.setItem("lanunCountry",c)}catch{}}
 function memoryPanel(d){let m=d.memory||{},t=d.system||{},used=t.used_mib,total=t.total_mib,percent=Number.isFinite(used)&&total>0?Math.max(0,Math.min(100,used/total*100)):0;return '<section class="panel memory-panel"><div><b>◈ Ghost Memory Guardian</b><small id="memState">'+esc(m.state||"Unknown")+' · '+esc(m.effective||"—")+'</small></div><div><label>Available RAM</label><b id="memAvailable">'+esc(m.available_mib??"—")+' MB</b><div class="mem-meter"><i id="memBar" style="width:'+percent+'%"></i></div></div><div><label>Telemetry / candidate batch</label><b id="memTiming">'+esc(m.poll_seconds??"—")+'s / '+esc(m.batch??"—")+'</b><small id="memPolicy">'+(m.allow_chain_probe?"GhostChain scanning ready":"Heavy scans paused")+'</small></div><label>Performance<select id="memoryMode" '+(busy?"disabled":"")+'>'+["eco","balanced","performance"].map(v=>'<option value="'+v+'" '+(m.mode===v?"selected":"")+'>'+v[0].toUpperCase()+v.slice(1)+'</option>').join("")+'</select></label></section>'}
 function primaryReady(d){return !d.switch_guard&&!!d.running&&(d.router_routing?!!(d.route_proof||d.health?.router)?.ok&&!!(d.route_proof||d.health?.router)?.dns:!!d.verified)}
+const auditRows = new Map(), autoEvents = [], trafficSamples = new Map();
+let auditMessage = "", auditRunning = false, cancelAudit = false, trafficMinutes = 15;
+let lastAutoNotice, lastTrafficUptime;
+
+function recordDashboard(d) {
+ const notice = d.automation_notice || "";
+ if (notice && notice !== lastAutoNotice) {
+  autoEvents.unshift({notice, time:lastAutoNotice === undefined ? null : Date.now()});
+  if (autoEvents.length > 10) autoEvents.pop();
+ }
+ lastAutoNotice = notice;
+}
+
+function recordTraffic(t) {
+ if (![t.uptime, stats.lan_tx, stats.lan_rx].every(Number.isFinite)) return;
+ if (t.uptime === lastTrafficUptime) return;
+ if (t.uptime < lastTrafficUptime) trafficSamples.clear();
+ lastTrafficUptime = t.uptime;
+ const minute = Math.floor(Date.now() / 60000);
+ trafficSamples.set(minute, [stats.lan_tx, stats.lan_rx]);
+ for (const key of trafficSamples.keys()) {
+  if (key <= minute - 1440 || key > minute) trafficSamples.delete(key);
+ }
+}
+
+function drawTraffic() {
+ const minute = Math.floor(Date.now() / 60000);
+ const rows = [...trafficSamples].filter(([key]) => key > minute - trafficMinutes);
+ if (!rows.length) return '<p class="subtitle">Waiting for LAN traffic samples.</p>';
+ const max = Math.max(0.01, ...rows.map(([, rates]) => Math.max(...rates)));
+ const paths = ["#62dce2", "#e5c27a"].map((color, index) => {
+  let previous;
+  const commands = rows.map(([key, rates]) => {
+   const x = (key - minute + trafficMinutes) * 600 / trafficMinutes;
+   const y = 90 - rates[index] * 80 / max;
+   const command = key === previous + 1 ? "L" : "M";
+   previous = key;
+   return command + x.toFixed(2) + " " + y.toFixed(2) + "h.01";
+  }).join(" ");
+  return '<path fill="none" stroke="'+color+'" vector-effect="non-scaling-stroke" d="'+commands+'"/>';
+ }).join("");
+ return '<small class="subtitle">'+max.toFixed(2)+' Mbps</small><svg role="img" aria-label="LAN download and upload rates" viewBox="0 0 600 100" preserveAspectRatio="none">'+paths+'</svg><small class="subtitle">Download · cyan / Upload · gold · samples from this tab</small>';
+}
+
+function auditCountries(d) {
+ return [...new Set((d.subscription?.countries || []).filter(row => row.sources?.Au1rxx)
+  .map(row => cleanCountry(row.country)).filter(Boolean))];
+}
+
+function dashboardPanels(d) {
+ recordDashboard(d);
+ const entries = [...auditRows.values()];
+ const rows = entries.filter(row => row.passed).map(row =>
+  '<tr><td>'+flag(row.country)+' '+esc(countryName(row.country))+'</td><td>'+row.passed+'/'+row.tested+
+  '</td><td>'+row.best+' ms</td><td>'+new Date(row.time).toLocaleTimeString()+'</td></tr>'
+ ).join("");
+ const failed = entries.filter(row => row.reason).map(row =>
+  '<li>'+esc(countryName(row.country)+": "+row.reason)+'</li>').join("");
+ const events = autoEvents.map(event => '<li>'+esc(event.time ? new Date(event.time).toLocaleTimeString()+" · " : "")+
+  esc(event.notice)+'</li>').join("");
+ const disabled = !auditRunning && (busy || d.route_trial || !primaryReady(d) || d.memory?.allow_chain_probe === false || !auditCountries(d).length);
+ const controls = '<button id="auditButton" class="right" '+(disabled ? "disabled" : "")+'>'+
+  (auditRunning ? "Hentikan ujian" : "Uji Semua")+'</button>';
+ return '<section class="panel"><div class="row"><h2>Negara Disahkan</h2>'+controls+'</div>'+
+  '<p class="subtitle">Au1rxx · kelompok calon terhad mengikut polisi memori router</p>'+
+  '<p class="subtitle" role="status">'+(auditRunning ? '<span class="audit-spinner" aria-hidden="true"></span>' : "")+esc(auditMessage || "Sambungkan Primary VPN dan jalankan ujian untuk mengesahkan negara.")+'</p>'+
+  (rows ? '<div class="table"><table><thead><tr><th>Negara</th><th>Node lulus / diuji</th><th>Latensi terbaik</th><th>Ujian terakhir</th></tr></thead><tbody>'+rows+'</tbody></table></div>' : "")+
+  (failed ? '<details><summary>Butiran ujian gagal</summary><ul>'+failed+'</ul></details>' : "")+
+  '</section><section class="panel"><h2>Aktiviti Auto Switch</h2>'+
+  (events ? '<ul class="dashboard-events">'+events+'</ul>' : '<p class="subtitle">Tiada aktiviti dikesan.</p>')+
+  '</section><section class="panel full"><div class="row"><h2>Trafik LAN</h2><div class="row right">'+
+  [[15,"15 min"],[60,"1 jam"],[1440,"24 jam"]].map(([value,label]) =>
+   '<button data-traffic-minutes="'+value+'" aria-pressed="'+(trafficMinutes===value)+'">'+label+'</button>').join("")+
+  '</div></div><div id="trafficHistory">'+drawTraffic()+'</div></section>';
+}
+
+async function runAudit() {
+ if (auditRunning) {cancelAudit = true; auditMessage = "Menunggu ujian semasa selesai…"; render(); return;}
+ if (busy || !primaryReady(data) || data.route_trial || data.memory?.allow_chain_probe === false) return;
+ const countries = auditCountries(data);
+ if (!countries.length) return;
+ busy = auditRunning = true;
+ cancelAudit = false;
+ auditRows.clear();
+ try {
+  for (const [position, country] of countries.entries()) {
+   if (cancelAudit) break;
+   auditMessage = "Memuatkan "+countryName(country)+" · "+(position+1)+"/"+countries.length;
+   render();
+   const batch = await api("audit_load", {country});
+   const row = {country, tested:0, passed:0, best:Infinity, reason:batch.count ? "" : "Tiada calon serasi"};
+   auditRows.set(country, row);
+   for (let index = 1; index <= batch.count && !cancelAudit; index++) {
+    auditMessage = countryName(country)+" · negara "+(position+1)+"/"+countries.length+" · node "+index+"/"+batch.count;
+    render();
+    const {test} = await api("audit_test", {token:batch.token, index});
+    row.tested++;
+    row.time = Date.now();
+    if (test.ok) {
+     row.passed++;
+     row.best = Math.min(row.best, test.ms);
+    } else row.reason = test.reason;
+   }
+  }
+  auditMessage = (cancelAudit ? "Ujian dihentikan" : "Ujian selesai")+" · "+
+   [...auditRows.values()].filter(row => row.passed).length+" negara disahkan.";
+ } catch (error) {
+  auditMessage = error.message || "Ujian terganggu.";
+ } finally {
+  busy = auditRunning = false;
+  render();
+ }
+}
+
 function dashboard(d,n,state){
  const t=d.system||{},a=d.automation||{},e=persistentExit(d),proof=e.proof,connected=state==="CONNECTED"||state==="PROXY VERIFIED",configured=!!e.cfg,verified=!!e.verified&&!!d.running,stop=d.running||d.switch_guard,ready=primaryReady(d);
  const label=d.switch_guard?"Switch protected":connected?"Connected":d.running?"Checking VPN":"Disconnected",mode=connected?(configured?(d.global_exit?.protocol==="socks"?"VPN + PROXY":"DOUBLE VPN"):"SINGLE HOP"):d.running?"CHECKING":"OFFLINE";
@@ -396,7 +515,7 @@ function dashboard(d,n,state){
  const actual=verified&&e.country?countryName(e.country):"Unverified";
  const connection='<section class="panel adaptive-connection"><div class="quick-head"><h2>'+ico("shield")+' Connection</h2></div>'+primary+'<div class="adaptive-divider"></div>'+secondary+'<div class="adaptive-public"><div class="node-flag-label">'+(verified?flag(e.country):ico("globe"))+'<div><small>Public IP · '+esc(actual)+'</small><b>'+esc(verified&&e.ip?e.ip:"—")+'</b></div></div><div class="tunnel-proof"><span class="'+(verified?"proof-ok":"")+'">'+(verified?"● HTTPS verified":"Awaiting verification")+'</span>'+(d.router_routing?'<span class="'+(proof?.dns?"proof-ok":"")+'">'+(proof?.dns_exit?"● DNS via secondary":proof?.dns?"● DNS verified":"DNS not verified")+'</span>':"")+'</div></div>'+(globalScan?.note?'<div class="exit-progress" role="status">'+esc(globalScan.note)+'</div>':'')+'</section>';
  const traffic='<section class="adaptive-traffic"><div class="command-metrics"><div class="panel speed-card download-card"><div class="stat-title"><i>'+ico("down")+'</i> Download</div><div class="speed-value"><strong>'+rate(stats.lan_tx)+'</strong><small>Mbps</small><span>LAN TX</span></div>'+graph(historyTX,"#62dce2")+'</div><div class="panel speed-card upload-card"><div class="stat-title"><i>'+ico("up")+'</i> Upload</div><div class="speed-value"><strong>'+rate(stats.lan_rx)+'</strong><small>Mbps</small><span>LAN RX</span></div>'+graph(historyRX,"#e5c27a")+'</div><div class="panel total-card"><div class="stat-title"><i>'+ico("data")+'</i> Total LAN data</div><div class="total-line"><strong>'+gb(Number.isFinite(t.lan_rx)&&Number.isFinite(t.lan_tx)?t.lan_rx+t.lan_tx:NaN)+' GB</strong><span>↓ '+gb(t.lan_tx)+' GB</span><span>↑ '+gb(t.lan_rx)+' GB</span></div></div><div class="panel latency-card"><div class="stat-title"><i>'+ico("gauge")+'</i> Exit latency</div><strong id="exitLatency">'+esc(verified&&Number.isFinite(proof?.ms)?proof.ms:"—")+' <small>ms</small></strong><span class="subtitle">HTTPS response</span></div></div></section>';
- return '<div class="adaptive-dashboard">'+power+connection+traffic+'</div>'
+ return '<div class="adaptive-dashboard">'+power+connection+traffic+dashboardPanels(d)+'</div>'
 }
 function openPicker(kind){
  if(busy||!data)return;
@@ -447,6 +566,13 @@ else if(page==="GhostChain")html=ghostPage(d,n,state);
 else if(page==="Settings")html=settingsPage(d,state);
 else html='<h1>'+esc(page)+'</h1><section class="panel"><p>Not enabled in this independent-proxy release.</p><p class="subtitle">Requires a verified tunnel and separate implementation. No demo controls or synthetic status are used.</p></section>';
 const container=$("page"),scrolls=container.dataset.renderedPage===page?[...container.querySelectorAll(".table,.country-grid")].map(x=>[x.scrollTop,x.scrollLeft]):[];container.dataset.renderedPage=page;container.innerHTML=html;container.querySelectorAll(".table,.country-grid").forEach((x,i)=>{if(scrolls[i]){x.scrollTop=scrolls[i][0];x.scrollLeft=scrolls[i][1]}});$("pageTitle").textContent=page==="Dashboard"?"Dashboard":"LanunVPN";$("page").querySelectorAll("[data-goto]").forEach(b=>b.onclick=()=>{if(busy)return;page=b.dataset.goto;formDirty=false;backupDraft=null;render();refreshOnEnter(page)});$("page").querySelectorAll("[data-action]").forEach(b=>b.onclick=()=>operate(b.dataset.action,b.dataset.action==="route_enable"?{profile:routeChoice}:{}));$("page").querySelectorAll("[data-select]").forEach(b=>b.onclick=()=>changePrimary(b.dataset.select));$("page").querySelectorAll("[data-delete]").forEach(b=>b.onclick=async()=>{if(!busy&&await confirmAction("Delete this LanunVPN node?"))operate("delete",{id:b.dataset.delete})});$("page").querySelectorAll("[data-edit]").forEach(b=>b.onclick=()=>openNode(b.dataset.edit));if($("choosePrimary"))$("choosePrimary").onclick=()=>openPicker("primary");if($("chooseSecondary"))$("chooseSecondary").onclick=()=>openPicker("secondary");for(const [id,k] of [["quickAutoSwitch","auto_switch"],["quickAutoStart","auto_start"]])if($(id))$(id).onchange=e=>{const a=data.automation||{};operate("automation_save",{auto_switch:k==="auto_switch"?e.target.checked:!!a.auto_switch,auto_start:k==="auto_start"?e.target.checked:!!a.auto_start,backup:Array.isArray(a.backup)?a.backup:[]})};if($("dashCountry"))$("dashCountry").onchange=e=>{setCountry(e.target.value);render()};if($("dashExit"))$("dashExit").onclick=()=>connectExit(globalCountry);if($("dashClear"))$("dashClear").onclick=()=>{globalScan=null;operate("chain_save",{id:""})};if($("addNode"))$("addNode").onclick=()=>openNode(null);if($("importNode"))$("importNode").onclick=()=>importClipboard(true);if($("pingAll"))$("pingAll").onclick=async()=>{if(busy)return;busy=true;render();try{for(const x of data.nodes||[]){message("Checking "+x.name+"…",false,"loading");try{latency[x.id]=(await api("node_probe",{id:x.id})).test;rememberFlag(x,latency[x.id])}catch(e){latency[x.id]={ok:false}}render()}const failed=(data.nodes||[]).filter(x=>!latency[x.id]?.ok).length;message("Node probes complete · "+failed+" failed",failed>0)}finally{busy=false;render()}};if($("routeProfile")){$("routeProfile").onchange=e=>{routeChoice=e.target.value}};if(data.global_exit)routeChoice="compat";
+if($("auditButton"))$("auditButton").onclick=runAudit;
+container.querySelectorAll("[data-traffic-minutes]").forEach(button=>button.onclick=()=>{
+ trafficMinutes=Number(button.dataset.trafficMinutes);
+ container.querySelectorAll("[data-traffic-minutes]").forEach(item=>item.setAttribute("aria-pressed",String(item===button)));
+ $("trafficHistory").innerHTML=drawTraffic();
+});
+
 if($("saveAuto")){for(const [id,k] of [["autoStart","auto_start"],["autoSwitch","auto_switch"]])$(id).onchange=async e=>{const draft={...backupDraft,[k]:e.target.checked};backupDraft=null;formDirty=false;await operate("automation_save",draft);backupDraft=null;render()};container.querySelectorAll("[data-backup]").forEach(b=>b.onclick=()=>{let a=backupDraft.backup,id=b.dataset.backup;backupDraft.backup=a.includes(id)?a.filter(x=>x!==id):a.length<16?[...a,id]:a;formDirty=true;render()});container.querySelectorAll("[data-move]").forEach(b=>b.onclick=()=>{let a=backupDraft.backup,i=a.indexOf(b.dataset.id),j=i+Number(b.dataset.move);if(i>=0&&j>=0&&j<a.length){[a[i],a[j]]=[a[j],a[i]];formDirty=true;render()}});$("saveAuto").onclick=async()=>{formDirty=false;const draft=backupDraft;backupDraft=null;if(!await operate("automation_save",draft)){backupDraft=draft;formDirty=true;render()}}}
 if($("tabFree")){for(const [id,tab] of [["tabFree","free"],["tabPrivate","private"]])$(id).onclick=()=>{if(!busy){chainTab=tab;render()}};container.querySelectorAll("[data-country]").forEach(b=>b.onclick=()=>{setCountry(b.dataset.country);render()});container.querySelectorAll("[data-private]").forEach(b=>b.onclick=()=>{privateExit=b.dataset.private;chainResult=null;render()});$("globalClear").onclick=()=>{globalScan=null;operate("chain_save",{id:""})};if($("subRefresh"))$("subRefresh").onclick=()=>{globalScan=null;operate("subscription_refresh")};if($("globalScan"))$("globalScan").onclick=()=>connectExit(globalCountry);if($("saveChain"))$("saveChain").onclick=()=>{chainResult=null;operate("chain_save",{id:privateExit})};if($("testChain"))$("testChain").onclick=async()=>{if(busy)return;busy=true;render();message("Testing secondary connection…",false,"loading");try{chainResult=(await api("chain_test")).test;message(chainResult?.ok?"Secondary connection verified.":"Secondary connection failed.",!chainResult?.ok)}catch(e){message(e.message,true)}finally{busy=false;render()}}}
 if($("adblockToggle"))$("adblockToggle").onchange=e=>operate("adblock_save",{enabled:e.target.checked});if($("adblockTest"))$("adblockTest").onclick=()=>operate("adblock_test");if($("memoryMode"))$("memoryMode").onchange=e=>operate("performance_save",{mode:e.target.value});if($("scanNetwork"))$("scanNetwork").onclick=()=>loadConsole();if($("settingsBoot"))$("settingsBoot").onchange=e=>operate("automation_save",{auto_start:e.target.checked,auto_switch:!!d.automation?.auto_switch,backup:Array.isArray(d.automation?.backup)?d.automation.backup:[]});if($("visualFX"))$("visualFX").onchange=e=>{visualFX=e.target.checked;try{localStorage.setItem("lanunVisualFX",visualFX?"on":"off")}catch{};document.body.classList.toggle("no-fx",!visualFX||data?.memory?.visuals===false||document.hidden)};document.body.classList.toggle("no-fx",!visualFX||data?.memory?.visuals===false||document.hidden);
@@ -637,6 +763,8 @@ $("nodeForm").onsubmit=async e=>{e.preventDefault();if(busy)return;let n=Object.
 function canPoll(){return page==="Dashboard"&&!busy&&!polling&&!formDirty&&!document.hidden&&!$("nodeDialog").open&&!$("pickDialog").open&&!$("noticeDialog").open&&!["SELECT","INPUT","TEXTAREA"].includes(document.activeElement?.tagName)}
 function updateValues(d){
  measure(d);let t=d.system||{},m=d.memory||{};
+ recordTraffic(t);
+ if($("trafficHistory"))$("trafficHistory").innerHTML=drawTraffic();
  let set=(el,v)=>{if(el)el.textContent=v},strip=document.querySelectorAll(".router-strip strong"),speeds=document.querySelectorAll(".speed-card strong"),total=document.querySelectorAll(".total-line strong,.total-line span");
  [stats.cpu||"—",t.used_mib!=null?t.used_mib+" / "+t.total_mib+" MB":"—",uptime(t.uptime),rate(stats.lan_rx)+" Mbps",rate(stats.lan_tx)+" Mbps"].forEach((v,i)=>set(strip[i+1],v));
  set(speeds[0],rate(stats.lan_tx));set(speeds[1],rate(stats.lan_rx));
